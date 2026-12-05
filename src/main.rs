@@ -1170,6 +1170,11 @@ fn main() -> eframe::Result<()> {
         eprintln!("sys2mic needs `pactl` and a running PipeWire (pipewire-pulse) or PulseAudio server.");
         std::process::exit(1);
     }
+    // Single instance: hold an abstract unix socket for the life of the process (the kernel frees it
+    // on exit, even after a crash). If it's taken, poke the running instance to raise its window and quit.
+    let Some(instance) = single_instance() else {
+        return Ok(());
+    };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([560.0, 720.0])
@@ -1178,5 +1183,31 @@ fn main() -> eframe::Result<()> {
             .with_title("Sys2Mic"),
         ..Default::default()
     };
-    eframe::run_native("Sys2Mic", opts, Box::new(|cc| Ok(Box::new(App::new(cc.egui_ctx.clone())))))
+    eframe::run_native("Sys2Mic", opts, Box::new(move |cc| {
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            for _ in instance.incoming().flatten() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ctx.request_repaint();
+            }
+        });
+        Ok(Box::new(App::new(cc.egui_ctx.clone())))
+    }))
+}
+
+/// Returns the listener if this is the first instance; `None` if another one is already running.
+fn single_instance() -> Option<std::os::unix::net::UnixListener> {
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::{fs::MetadataExt, net::{SocketAddr, UnixListener, UnixStream}};
+    let uid = fs::metadata("/proc/self").map(|m| m.uid()).unwrap_or(0);
+    let addr = SocketAddr::from_abstract_name(format!("sys2mic-{uid}")).ok()?;
+    match UnixListener::bind_addr(&addr) {
+        Ok(l) => Some(l),
+        Err(_) => {
+            let _ = UnixStream::connect_addr(&addr);
+            eprintln!("sys2mic is already running.");
+            None
+        }
+    }
 }
