@@ -61,14 +61,15 @@ fn load_module(name: &str, args: &[String]) -> Result<u32, String> {
         .map_err(|e| format!("bad module id for {name}: {e}"))
 }
 
-/// Unload any module left over from an earlier run (e.g. after a crash).
-fn cleanup_stale() {
+/// Unload any module left over from an earlier run (e.g. after a crash), except `keep`.
+fn cleanup_stale(keep: &[u32]) {
     // JSON module listing has no index field, so use the short text form: "<id>\t<name>\t<args>".
     let list = pactl(&["list", "short", "modules"]).unwrap_or_default();
     let mut ids: Vec<u32> = list
         .lines()
         .filter(|l| l.contains(TAG))
         .filter_map(|l| l.split('\t').next()?.parse().ok())
+        .filter(|id| !keep.contains(id))
         .collect();
     ids.sort_unstable_by(|a, b| b.cmp(a)); // loopbacks first, null sink last
     for id in ids {
@@ -350,10 +351,10 @@ struct Meter {
 }
 
 impl Meter {
-    fn start(ctx: egui::Context) -> Option<Meter> {
+    fn start(ctx: egui::Context, device: &str) -> Option<Meter> {
         let mut child = Command::new("parec")
             .args([
-                "-d", VMIC, "--raw", "--format=s16le", "--channels=1", "--rate=16000",
+                "-d", device, "--raw", "--format=s16le", "--channels=1", "--rate=16000",
                 "--latency-msec=30", "--client-name=sys2mic-meter",
                 "--property=media.role=Peak", "--property=media.name=sys2mic level meter",
             ])
@@ -439,8 +440,8 @@ fn move_app_streams(our_modules: &[u32], target: &str) -> Vec<String> {
 }
 
 impl Route {
-    fn start(cfg: &Config) -> Result<Route, String> {
-        cleanup_stale();
+    fn start(cfg: &Config, keep: &[u32]) -> Result<Route, String> {
+        cleanup_stale(keep);
         let mut r = Route {
             modules: vec![], sys_loop: 0, mic_loop: None, prev_default_source: None,
             moved: vec![], listen_loop: None, meter: None,
@@ -584,6 +585,44 @@ impl Drop for Route {
     }
 }
 
+/// "Hear myself": the real mic played straight to an output with minimal delay (sidetone),
+/// independent of the main routing. Also meters the mic, so you can see it picks you up.
+struct HearSelf {
+    module: u32,
+    meter: Option<Meter>,
+}
+
+const HEAR_LATENCY_MS: u32 = 10;
+
+impl HearSelf {
+    fn start(cfg: &Config, ctx: egui::Context) -> Result<HearSelf, String> {
+        let module = load_module(
+            "module-loopback",
+            &[
+                format!("source={}", cfg.mic),
+                format!("sink={}", cfg.hear_out),
+                format!("latency_msec={HEAR_LATENCY_MS}"),
+                "source_dont_move=true".into(),
+                "sink_dont_move=true".into(),
+                format!("sink_input_properties=media.name={TAG}-hear-myself"),
+            ],
+        )?;
+        Route::set_vol(module, cfg.hear_vol);
+        Ok(HearSelf { module, meter: Meter::start(ctx, &cfg.mic) })
+    }
+
+    fn level(&self) -> f32 {
+        self.meter.as_ref().map_or(0.0, |m| m.level())
+    }
+}
+
+impl Drop for HearSelf {
+    fn drop(&mut self) {
+        self.meter = None;
+        let _ = pactl(&["unload-module", &self.module.to_string()]);
+    }
+}
+
 // ---------- config ----------
 
 #[derive(Clone)]
@@ -604,6 +643,8 @@ struct Config {
     listen_out: String,
     listen_vol: f32,
     listen_delay_ms: u32,
+    hear_out: String, // where "Hear myself" plays your mic (headphones)
+    hear_vol: f32,
 }
 
 fn config_path() -> PathBuf {
@@ -649,6 +690,8 @@ impl Config {
             listen_out: s("listen_out", String::new()),
             listen_vol: f("listen_vol", 100.0),
             listen_delay_ms: v["listen_delay_ms"].as_u64().unwrap_or(300) as u32,
+            hear_out: s("hear_out", pactl(&["get-default-sink"]).unwrap_or_default()),
+            hear_vol: f("hear_vol", 30.0),
         }
     }
 
@@ -662,6 +705,7 @@ impl Config {
             "latency_ms": self.latency_ms, "make_default": self.make_default,
             "listen_out": self.listen_out, "listen_vol": self.listen_vol,
             "listen_delay_ms": self.listen_delay_ms,
+            "hear_out": self.hear_out, "hear_vol": self.hear_vol,
         });
         let p = config_path();
         if let Some(d) = p.parent() {
@@ -678,6 +722,7 @@ struct App {
     outputs: Vec<Device>,
     mics: Vec<Device>,
     route: Option<Route>,
+    hear: Option<HearSelf>, // not saved: always starts off
     status: String,
     ctx: egui::Context,
     apps: Arc<Mutex<AppsState>>,
@@ -695,6 +740,7 @@ impl App {
             outputs: vec![],
             mics: vec![],
             route: None,
+            hear: None,
             status: "Stopped".into(),
             ctx,
             apps,
@@ -719,9 +765,10 @@ impl App {
             self.cfg.listen = false;
             self.status = "Stopped".into();
         } else {
-            match Route::start(&self.cfg) {
+            let keep: Vec<u32> = self.hear.iter().map(|h| h.module).collect();
+            match Route::start(&self.cfg, &keep) {
                 Ok(mut r) => {
-                    r.meter = Meter::start(self.ctx.clone());
+                    r.meter = Meter::start(self.ctx.clone(), VMIC);
                     if self.cfg.only_apps {
                         let mut a = self.apps.lock().unwrap();
                         a.selected = self.cfg.apps.clone();
@@ -982,6 +1029,8 @@ impl eframe::App for App {
         let mut cfg_changed = false;
         let mut listen_toggled: Option<bool> = None;
         let mut delay_changed = false;
+        let mut hear_toggled: Option<bool> = None;
+        let mut hear_vol_changed = false;
         let mut toggle = false;
 
         egui::CentralPanel::default()
@@ -1054,16 +1103,36 @@ impl eframe::App for App {
 
             // ---- your microphone ----
             theme::card(ui, "Your microphone", |ui| {
+                let hearing = self.hear.is_some();
+                ui.horizontal(|ui| {
+                    ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new("Device"));
+                    cfg_changed |= Self::picker(ui, "mic", &self.mics, &mut self.cfg.mic, !running && !hearing);
+                });
                 ui.add_enabled_ui(!running, |ui| {
                     cfg_changed |= ui.checkbox(&mut self.cfg.include_mic, "Mix my real mic in too").changed();
                 });
                 if self.cfg.include_mic {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new("Device"));
-                        cfg_changed |= Self::picker(ui, "mic", &self.mics, &mut self.cfg.mic, !running);
-                    });
                     vol_changed |= Self::volume_row(ui, "Volume", &mut self.cfg.mic_vol, Some(&mut self.cfg.mic_muted), 200.0);
                 }
+
+                // ---- hear myself ----
+                ui.separator();
+                ui.horizontal(|ui| {
+                    let mut want = hearing;
+                    ui.add_enabled_ui(!self.cfg.mic.is_empty() && !self.cfg.hear_out.is_empty(), |ui| {
+                        if ui.checkbox(&mut want, "🎧 Hear myself on").on_hover_text("Plays your mic in your headphones with almost no delay, so you can hear yourself talk.").changed() {
+                            hear_toggled = Some(want);
+                        }
+                    });
+                    cfg_changed |= Self::picker(ui, "hear_out", &self.outputs, &mut self.cfg.hear_out, !hearing);
+                });
+                if hearing {
+                    let lvl = self.hear.as_ref().map_or(0.0, |h| h.level());
+                    theme::meter(ui, lvl, true);
+                    ui.label(egui::RichText::new("The bar moves when you talk. If it stays on \"silence\", pick another device.").small().weak());
+                    hear_vol_changed |= Self::volume_row(ui, "Hear vol", &mut self.cfg.hear_vol, None, 150.0);
+                }
+                ui.label(egui::RichText::new("Use headphones: on speakers your mic hears itself and screeches.").small().weak());
             });
             ui.add_space(6.0);
 
@@ -1142,6 +1211,21 @@ impl eframe::App for App {
                 }
             }
         }
+        if let Some(on) = hear_toggled {
+            self.hear = None; // unloads the old loopback
+            if on {
+                match HearSelf::start(&self.cfg, self.ctx.clone()) {
+                    Ok(h) => self.hear = Some(h),
+                    Err(e) => self.status = format!("Error: {e}"),
+                }
+            }
+        }
+        if hear_vol_changed {
+            if let Some(h) = &self.hear {
+                Route::set_vol(h.module, self.cfg.hear_vol);
+            }
+            cfg_changed = true;
+        }
         if vol_changed {
             if let Some(r) = &self.route {
                 r.apply_volumes(&self.cfg);
@@ -1154,6 +1238,7 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.cfg.save();
+        self.hear = None;
         if let Some(mut r) = self.route.take() {
             self.apps.lock().unwrap().link_to = None;
             r.stop();
@@ -1163,7 +1248,7 @@ impl eframe::App for App {
 
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--cleanup") {
-        cleanup_stale();
+        cleanup_stale(&[]);
         return Ok(());
     }
     if Command::new("pactl").arg("info").output().map(|o| !o.status.success()).unwrap_or(true) {
