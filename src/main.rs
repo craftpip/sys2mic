@@ -303,10 +303,11 @@ struct AppsState {
     apps: Vec<AppInfo>,         // apps playing right now
     selected: Vec<String>,      // keys of apps to send
     link_to: Option<String>,    // sink to link into while routing in only-apps mode
+    capture_to: Option<String>, // while running with "move recording apps": keep new recording streams on this source
     available: Option<bool>,    // None until the first poll; false = no pw-dump (plain PulseAudio)
 }
 
-/// Every second: refresh the app list and, while routing, keep the links in sync
+/// Every 3 s (pw-dump is ~400 KB of JSON; every second cost ~5% CPU): refresh the app list and, while routing, keep the links in sync
 /// (apps open new streams all the time, e.g. browser tabs or a game restarting audio).
 fn start_app_poller(state: Arc<Mutex<AppsState>>, ctx: egui::Context) {
     std::thread::spawn(move || loop {
@@ -321,6 +322,10 @@ fn start_app_poller(state: Arc<Mutex<AppsState>>, ctx: egui::Context) {
         let apps = dump.as_deref().map(list_apps).unwrap_or_default();
         {
             let mut s = state.lock().unwrap();
+            // Checked and done under the lock, so once stop clears capture_to no move can follow it.
+            if let Some(t) = &s.capture_to {
+                move_app_streams(t, None);
+            }
             let changed = s.apps != apps || s.available != Some(dump.is_some());
             s.apps = apps;
             s.available = Some(dump.is_some());
@@ -328,7 +333,7 @@ fn start_app_poller(state: Arc<Mutex<AppsState>>, ctx: egui::Context) {
                 ctx.request_repaint();
             }
         }
-        std::thread::sleep(std::time::Duration::from_millis(1000));
+        std::thread::sleep(std::time::Duration::from_millis(3000));
     });
 }
 
@@ -338,7 +343,7 @@ struct Route {
     modules: Vec<u32>, // unloaded in reverse order
     sys_loop: u32,
     mic_loop: Option<u32>,
-    prev_default_source: Option<String>,
+    return_to: Option<String>, // real mic to give moved apps back on stop
     moved: Vec<String>, // names of apps moved onto the virtual mic (shown in the status line)
     listen_loop: Option<u32>,
     meter: Option<Meter>,
@@ -368,6 +373,7 @@ impl Meter {
         std::thread::spawn(move || {
             let mut buf = [0u8; 960]; // 30 ms of 16 kHz mono s16
             let mut shown = 0f32;
+            let mut n = 0u32;
             while out.read_exact(&mut buf).is_ok() {
                 let peak = buf
                     .chunks_exact(2)
@@ -376,7 +382,13 @@ impl Meter {
                 // fast attack, slow fall so the bar is readable
                 shown = if peak > shown { peak } else { shown * 0.85 + peak * 0.15 };
                 lv.store(shown.to_bits(), Ordering::Relaxed);
-                ctx.request_repaint();
+                // Redraw ~8 times a second, not on every 30 ms chunk: a redraw per chunk costs a
+                // constant ~8% of a CPU core while running, which games feel.
+                n += 1;
+                // ...and not at all while the window is minimized.
+                if n % 4 == 0 && ctx.input(|i| i.viewport().minimized) != Some(true) {
+                    ctx.request_repaint();
+                }
             }
         });
         Some(Meter { child, level })
@@ -394,9 +406,10 @@ impl Drop for Meter {
     }
 }
 
-/// Move every app's recording stream onto `target`, skipping our own loopbacks,
-/// monitor captures (screen recorders etc.) and peak-meter streams. Returns app names.
-fn move_app_streams(our_modules: &[u32], target: &str) -> Vec<String> {
+/// Move apps' recording streams onto `target` (only those on `only_from`, if given), skipping
+/// streams owned by a module (our loopbacks and other audio plumbing), monitor captures
+/// (screen recorders etc.) and peak-meter streams. Returns app names.
+fn move_app_streams(target: &str, only_from: Option<&str>) -> Vec<String> {
     let sources = pactl_json("sources");
     let name_of = |idx: u64| {
         sources
@@ -410,7 +423,7 @@ fn move_app_streams(our_modules: &[u32], target: &str) -> Vec<String> {
     for so in pactl_json("source-outputs") {
         let owner = so["owner_module"].as_str().and_then(|s| s.parse::<u32>().ok())
             .or_else(|| so["owner_module"].as_u64().map(|v| v as u32));
-        if owner.is_some_and(|o| our_modules.contains(&o)) {
+        if owner.is_some() {
             continue;
         }
         let p = &so["properties"];
@@ -425,6 +438,9 @@ fn move_app_streams(our_modules: &[u32], target: &str) -> Vec<String> {
         }
         let src = name_of(so["source"].as_u64().unwrap_or(u64::MAX));
         if src == target || src.ends_with(".monitor") || src.contains(TAG) && target == VMIC {
+            continue;
+        }
+        if only_from.is_some_and(|f| f != src) {
             continue;
         }
         if let Some(idx) = so["index"].as_u64() {
@@ -443,7 +459,7 @@ impl Route {
     fn start(cfg: &Config, keep: &[u32]) -> Result<Route, String> {
         cleanup_stale(keep);
         let mut r = Route {
-            modules: vec![], sys_loop: 0, mic_loop: None, prev_default_source: None,
+            modules: vec![], sys_loop: 0, mic_loop: None, return_to: None,
             moved: vec![], listen_loop: None, meter: None,
         };
         let res = (|| {
@@ -495,11 +511,12 @@ impl Route {
                 r.mic_loop = Some(id);
             }
             if cfg.make_default {
-                r.prev_default_source = pactl(&["get-default-source"]).ok();
-                pactl(&["set-default-source", VMIC])?;
-                // Apps already recording (e.g. a game with no mic picker) don't follow the
-                // default change, so move their streams onto the virtual mic too.
-                r.moved = move_app_streams(&r.modules, VMIC);
+                // Move recording apps (e.g. a game with no mic picker) onto the virtual mic; the
+                // poller moves ones that start later. The system default mic is never changed: that
+                // setting is saved by the session manager, and a run that didn't stop cleanly left
+                // every app on a mic that no longer existed.
+                r.return_to = if cfg.mic.is_empty() { pactl(&["get-default-source"]).ok() } else { Some(cfg.mic.clone()) };
+                r.moved = move_app_streams(VMIC, None);
             }
             Ok::<(), String>(())
         })();
@@ -563,13 +580,9 @@ impl Route {
 
     fn stop(&mut self) {
         self.meter = None;
-        if let Some(prev) = self.prev_default_source.take() {
-            if prev != VMIC {
-                let _ = pactl(&["set-default-source", &prev]);
-                // Put apps that are still recording from the virtual mic back on the real one
-                // before it disappears (otherwise they'd fall back to whatever PipeWire picks).
-                let _ = move_app_streams(&self.modules, &prev);
-            }
+        // Give apps on the virtual mic the real one back before it disappears.
+        if let Some(mic) = self.return_to.take().filter(|m| !m.contains(TAG)) {
+            move_app_streams(&mic, Some(VMIC));
         }
         self.moved.clear();
         self.listen_loop = None;
@@ -620,6 +633,24 @@ impl Drop for HearSelf {
     fn drop(&mut self) {
         self.meter = None;
         let _ = pactl(&["unload-module", &self.module.to_string()]);
+    }
+}
+
+/// Undo what a run that didn't stop cleanly (crash, kill, older version) left behind: apps still
+/// on the virtual mic go back to the real one, our modules are unloaded, and a system default mic
+/// that an older version set to the virtual mic is pointed back at the real one.
+fn recover(mic: &str) {
+    if !mic.is_empty() {
+        move_app_streams(mic, Some(VMIC));
+    }
+    cleanup_stale(&[]);
+    let configured = Command::new("pw-metadata")
+        .args(["0", "default.configured.audio.source"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+    if !mic.is_empty() && configured.contains(&format!("\"{VMIC}\"")) {
+        let _ = pactl(&["set-default-source", mic]);
     }
 }
 
@@ -733,6 +764,7 @@ impl App {
     fn new(ctx: egui::Context) -> App {
         theme::apply(&ctx);
         let cfg = Config::load();
+        recover(&cfg.mic);
         let apps = Arc::new(Mutex::new(AppsState { selected: cfg.apps.clone(), ..Default::default() }));
         start_app_poller(apps.clone(), ctx.clone());
         let mut app = App {
@@ -760,7 +792,11 @@ impl App {
 
     fn toggle(&mut self) {
         if let Some(mut r) = self.route.take() {
-            self.apps.lock().unwrap().link_to = None;
+            {
+                let mut a = self.apps.lock().unwrap();
+                a.link_to = None;
+                a.capture_to = None;
+            }
             r.stop();
             self.cfg.listen = false;
             self.status = "Stopped".into();
@@ -769,6 +805,9 @@ impl App {
             match Route::start(&self.cfg, &keep) {
                 Ok(mut r) => {
                     r.meter = Meter::start(self.ctx.clone(), VMIC);
+                    if self.cfg.make_default {
+                        self.apps.lock().unwrap().capture_to = Some(VMIC.into());
+                    }
                     if self.cfg.only_apps {
                         let mut a = self.apps.lock().unwrap();
                         a.selected = self.cfg.apps.clone();
@@ -787,7 +826,7 @@ impl App {
     }
 
     /// Rows of apps to send: open apps first, then remembered / typed ones that aren't running.
-    /// Can be changed while running; the poller applies it within a second.
+    /// Can be changed while running; the poller applies it within a few seconds.
     fn app_picker(&mut self, ui: &mut egui::Ui) -> bool {
         let (open, available) = {
             let a = self.apps.lock().unwrap();
@@ -825,54 +864,48 @@ impl App {
                 rows.push((a, false));
             }
         }
+        // Ticked apps first, so what is being sent is always in view.
+        rows.sort_by_key(|(a, _)| !self.cfg.apps.iter().any(|k| k.eq_ignore_ascii_case(&a.key)));
 
         let mut forget: Option<String> = None;
-        if rows.is_empty() {
-            ui.weak("No apps are connected to audio. Open one, or add it by name below.");
-        }
-        egui::Frame::none()
-            .fill(ui.visuals().extreme_bg_color)
-            .rounding(6.0)
-            .inner_margin(egui::Margin::symmetric(8.0, 4.0))
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical().max_height(190.0).auto_shrink([false, true]).show(ui, |ui| {
-                    for (app, is_open) in rows {
-                        let mut on = self.cfg.apps.iter().any(|k| k.eq_ignore_ascii_case(&app.key));
-                        ui.horizontal(|ui| {
-                            ui.set_min_height(26.0);
-                            let name = if is_open { egui::RichText::new(&app.label) } else { egui::RichText::new(&app.label).weak() };
-                            let r = ui.checkbox(&mut on, name).on_hover_text(format!("program: {}", app.key));
-                            if r.changed() {
-                                if on {
-                                    self.cfg.apps.push(app.key.clone());
-                                } else {
-                                    self.cfg.apps.retain(|k| !k.eq_ignore_ascii_case(&app.key));
-                                }
-                                changed = true;
-                            }
-                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if !is_open && !on && ui.small_button("✕").on_hover_text("Forget this app").clicked() {
-                                    forget = Some(app.key.clone());
-                                }
-                                if app.playing {
-                                    theme::badge(ui, "playing", theme::GREEN);
-                                } else if !is_open {
-                                    theme::badge(ui, "not running", ui.visuals().weak_text_color());
-                                }
-                            });
-                        });
+        egui::ScrollArea::vertical().max_height(168.0).auto_shrink([false, true]).show(ui, |ui| {
+            if rows.is_empty() {
+                ui.weak("No apps are using audio yet.");
+            }
+            for (app, is_open) in rows {
+                let mut on = self.cfg.apps.iter().any(|k| k.eq_ignore_ascii_case(&app.key));
+                ui.horizontal(|ui| {
+                    ui.set_min_height(24.0);
+                    let name = if is_open { egui::RichText::new(&app.label) } else { egui::RichText::new(&app.label).weak() };
+                    if ui.checkbox(&mut on, name).on_hover_text(format!("program: {}", app.key)).changed() {
+                        if on {
+                            self.cfg.apps.push(app.key.clone());
+                        } else {
+                            self.cfg.apps.retain(|k| !k.eq_ignore_ascii_case(&app.key));
+                        }
+                        changed = true;
                     }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !is_open && !on {
+                            let x = egui::Button::new(egui::RichText::new("×").weak()).frame(false);
+                            if ui.add(x).on_hover_text("Forget this app").clicked() {
+                                forget = Some(app.key.clone());
+                            }
+                        }
+                        if app.playing {
+                            theme::dot(ui, theme::GREEN).on_hover_text("playing");
+                        }
+                    });
                 });
-            });
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            let r = ui.add(
-                egui::TextEdit::singleline(&mut self.add_app)
-                    .hint_text("Add an app by name, e.g. spotify")
-                    .desired_width(ui.available_width() - 60.0),
-            );
-            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            }
+        });
+        let r = ui.add(
+            egui::TextEdit::singleline(&mut self.add_app)
+                .hint_text("+ Add an app by name, then Enter")
+                .frame(false)
+                .desired_width(ui.available_width()),
+        );
+        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
             let typed = self.add_app.trim().to_string();
             // use the real key if the name matches an app we've seen ("Google Chrome" → "chrome")
             let name = self
@@ -882,14 +915,12 @@ impl App {
                 .find(|(k, l)| k.eq_ignore_ascii_case(&typed) || l.eq_ignore_ascii_case(&typed))
                 .map(|(k, _)| k.clone())
                 .unwrap_or(typed);
-            if (ui.add_sized([52.0, 24.0], egui::Button::new("Add")).clicked() || enter) && !name.is_empty() {
-                if !self.cfg.apps.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
-                    self.cfg.apps.push(name);
-                    changed = true;
-                }
-                self.add_app.clear();
+            if !name.is_empty() && !self.cfg.apps.iter().any(|k| k.eq_ignore_ascii_case(&name)) {
+                self.cfg.apps.push(name);
+                changed = true;
             }
-        });
+            self.add_app.clear();
+        }
         if let Some(k) = forget {
             self.cfg.known_apps.retain(|(kk, _)| kk != &k);
             changed = true;
@@ -905,7 +936,7 @@ impl App {
             .iter()
             .find(|d| &d.name == sel)
             .map(|d| d.desc.clone())
-            .unwrap_or_else(|| if sel.is_empty() { "choose…".into() } else { sel.clone() });
+            .unwrap_or_else(|| if sel.is_empty() { "Choose…".into() } else { sel.clone() });
         let before = sel.clone();
         ui.add_enabled_ui(enabled, |ui| {
             egui::ComboBox::from_id_salt(id)
@@ -920,27 +951,41 @@ impl App {
         *sel != before
     }
 
-    /// "Volume  [=====slider=====] 120%  [Mute]" on one line.
+    /// "Label  [======slider======] 72%  🔊" on one line; the speaker icon mutes.
     fn volume_row(ui: &mut egui::Ui, label: &str, vol: &mut f32, muted: Option<&mut bool>, max: f32) -> bool {
         let mut changed = false;
-        let mut no_mute = false;
-        let has_mute = muted.is_some();
-        let muted = muted.unwrap_or(&mut no_mute);
         ui.horizontal(|ui| {
-            ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new(label));
+            ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new(egui::RichText::new(label).weak()));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if has_mute {
-                    let mute = egui::Button::new(if *muted { "🔇 Muted" } else { "🔊 Mute" }).selected(*muted);
-                    if ui.add_sized([86.0, 22.0], mute).clicked() {
-                        *muted = !*muted;
-                        changed = true;
+                let is_muted = match muted {
+                    Some(m) => {
+                        let icon = egui::Button::new(if *m { "🔇" } else { "🔊" }).frame(false);
+                        if ui.add_sized([22.0, 20.0], icon).on_hover_text(if *m { "Unmute" } else { "Mute" }).clicked() {
+                            *m = !*m;
+                            changed = true;
+                        }
+                        *m
                     }
-                }
-                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(80.0);
+                    None => false,
+                };
+                ui.add_sized([44.0, 20.0], egui::Label::new(egui::RichText::new(if is_muted { "muted".into() } else { format!("{:.0}%", vol) }).weak()));
+                ui.spacing_mut().slider_width = ui.available_width().max(60.0);
                 ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    changed |= ui
-                        .add_enabled(!*muted, egui::Slider::new(vol, 0.0..=max).suffix("%").step_by(1.0).trailing_fill(true))
-                        .changed();
+                    let r = ui.add_enabled(!is_muted, egui::Slider::new(vol, 0.0..=max).show_value(false).step_by(1.0).trailing_fill(true));
+                    changed |= r.changed();
+                    // Mouse wheel over the slider changes the volume (2% per notch) instead of scrolling the page.
+                    if r.hovered() && !is_muted {
+                        let dy = ui.input(|i| i.raw_scroll_delta.y);
+                        if dy != 0.0 {
+                            let step = if dy.abs() >= 20.0 { 2.0 * dy.signum() } else { dy * 0.1 }; // wheel notch vs touchpad
+                            *vol = (*vol + step).clamp(0.0, max);
+                            changed = true;
+                            ui.input_mut(|i| {
+                                i.raw_scroll_delta = egui::Vec2::ZERO;
+                                i.smooth_scroll_delta = egui::Vec2::ZERO;
+                            });
+                        }
+                    }
                 });
             });
         });
@@ -951,74 +996,246 @@ impl App {
 mod theme {
     use eframe::egui::{self, Color32};
 
-    pub const GREEN: Color32 = Color32::from_rgb(70, 190, 110);
+    pub const GREEN: Color32 = Color32::from_rgb(80, 200, 120);
     pub const YELLOW: Color32 = Color32::from_rgb(225, 180, 50);
-    pub const RED: Color32 = Color32::from_rgb(230, 85, 85);
-    pub const ACCENT: Color32 = Color32::from_rgb(90, 140, 240);
-    pub const LABEL_W: f32 = 80.0;
+    pub const RED: Color32 = Color32::from_rgb(235, 90, 90);
+    pub const ACCENT: Color32 = Color32::from_rgb(110, 150, 245);
+    pub const LABEL_W: f32 = 72.0;
+    const BG: Color32 = Color32::from_rgb(22, 22, 25);
+    const FIELD: Color32 = Color32::from_rgb(34, 34, 39);
+    const HOVER: Color32 = Color32::from_rgb(44, 44, 50);
 
     pub fn apply(ctx: &egui::Context) {
+        ctx.set_visuals(egui::Visuals::dark());
         ctx.style_mut(|s| {
             use egui::{FontId, TextStyle};
-            s.text_styles.insert(TextStyle::Body, FontId::proportional(14.5));
-            s.text_styles.insert(TextStyle::Button, FontId::proportional(14.5));
-            s.text_styles.insert(TextStyle::Small, FontId::proportional(12.0));
-            s.text_styles.insert(TextStyle::Heading, FontId::proportional(20.0));
-            s.spacing.item_spacing = egui::vec2(8.0, 8.0);
-            s.spacing.button_padding = egui::vec2(10.0, 4.0);
-            s.spacing.interact_size.y = 24.0;
-            s.visuals.selection.bg_fill = ACCENT;
-            s.visuals.widgets.inactive.rounding = 6.0.into();
-            s.visuals.widgets.hovered.rounding = 6.0.into();
-            s.visuals.widgets.active.rounding = 6.0.into();
+            s.text_styles.insert(TextStyle::Body, FontId::proportional(14.0));
+            s.text_styles.insert(TextStyle::Button, FontId::proportional(14.0));
+            s.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+            s.text_styles.insert(TextStyle::Heading, FontId::proportional(19.0));
+            s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+            s.spacing.button_padding = egui::vec2(10.0, 5.0);
+            s.spacing.interact_size.y = 26.0;
+            s.spacing.scroll = egui::style::ScrollStyle::solid();
+            s.spacing.scroll.bar_width = 6.0;
+            let v = &mut s.visuals;
+            v.panel_fill = BG;
+            v.window_fill = FIELD;
+            v.extreme_bg_color = FIELD;
+            v.faint_bg_color = FIELD;
+            v.selection.bg_fill = ACCENT;
+            v.selection.stroke.color = Color32::WHITE;
+            v.slider_trailing_fill = true;
+            for w in [&mut v.widgets.inactive, &mut v.widgets.hovered, &mut v.widgets.active, &mut v.widgets.open] {
+                w.rounding = 7.0.into();
+                w.bg_stroke = egui::Stroke::NONE;
+            }
+            v.widgets.inactive.bg_fill = FIELD;
+            v.widgets.inactive.weak_bg_fill = FIELD;
+            v.widgets.hovered.bg_fill = HOVER;
+            v.widgets.hovered.weak_bg_fill = HOVER;
+            v.widgets.active.weak_bg_fill = HOVER;
+            v.widgets.open.weak_bg_fill = HOVER;
+            v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(40));
         });
     }
 
-    /// A titled, rounded panel.
-    pub fn card<R>(ui: &mut egui::Ui, title: &str, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
-        egui::Frame::none()
-            .fill(ui.visuals().faint_bg_color)
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .rounding(10.0)
-            .inner_margin(14.0)
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.label(egui::RichText::new(title).strong().size(15.5));
-                ui.add_space(2.0);
-                add(ui)
-            })
-            .inner
+    /// A quiet section heading: small, uppercase, dim.
+    pub fn section(ui: &mut egui::Ui, title: &str) {
+        ui.add_space(14.0);
+        ui.label(egui::RichText::new(title.to_uppercase()).small().strong().color(ui.visuals().weak_text_color()));
+        ui.add_space(2.0);
     }
 
-    pub fn badge(ui: &mut egui::Ui, text: &str, color: Color32) {
-        egui::Frame::none()
-            .stroke(egui::Stroke::new(1.0_f32, color))
-            .rounding(8.0)
-            .inner_margin(egui::Margin::symmetric(6.0, 1.0))
-            .show(ui, |ui| ui.label(egui::RichText::new(text).small().color(color)));
+    pub fn dot(ui: &mut egui::Ui, color: Color32) -> egui::Response {
+        let (rect, resp) = ui.allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+        ui.painter().circle_filled(rect.center(), 3.5, color);
+        resp
     }
 
-    /// Horizontal level bar, -60..0 dB.
+    /// An on/off switch.
+    pub fn switch(ui: &mut egui::Ui, on: &mut bool) -> egui::Response {
+        let (rect, mut resp) = ui.allocate_exact_size(egui::vec2(36.0, 20.0), egui::Sense::click());
+        if resp.clicked() {
+            *on = !*on;
+            resp.mark_changed();
+        }
+        let t = ui.ctx().animate_bool(resp.id, *on);
+        let enabled = ui.is_enabled();
+        let off_fill = if resp.hovered() && enabled { HOVER } else { FIELD };
+        let fill = if enabled { lerp(off_fill, ACCENT, t) } else { off_fill.gamma_multiply(0.6) };
+        let p = ui.painter();
+        p.rect_filled(rect, 10.0, fill);
+        let x = egui::lerp(rect.left() + 10.0..=rect.right() - 10.0, t);
+        let knob = if enabled { Color32::WHITE } else { Color32::from_gray(110) };
+        p.circle_filled(egui::pos2(x, rect.center().y), 7.0, knob);
+        resp
+    }
+
+    fn lerp(a: Color32, b: Color32, t: f32) -> Color32 {
+        let m = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+        Color32::from_rgb(m(a.r(), b.r()), m(a.g(), b.g()), m(a.b(), b.b()))
+    }
+
+    /// "Label ............ [switch]". Returns true when flipped.
+    pub fn switch_row(ui: &mut egui::Ui, label: &str, on: &mut bool, enabled: bool, hint: &str) -> bool {
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.set_min_height(26.0);
+            ui.add_enabled(enabled, egui::Label::new(label));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.add_enabled_ui(enabled, |ui| {
+                    changed = switch(ui, on).on_hover_text(hint).changed();
+                });
+            });
+        });
+        changed
+    }
+
+    /// Two-way choice drawn as one control.
+    pub fn segmented(ui: &mut egui::Ui, value: &mut bool, a: (bool, &str), b: (bool, &str)) -> bool {
+        let mut changed = false;
+        egui::Frame::none().fill(FIELD).rounding(8.0).inner_margin(3.0).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.x = 3.0;
+            ui.horizontal(|ui| {
+                let w = (ui.available_width() - 3.0) / 2.0;
+                for (val, text) in [a, b] {
+                    let sel = *value == val;
+                    let txt = egui::RichText::new(text).color(if sel { Color32::WHITE } else { ui.visuals().weak_text_color() });
+                    let btn = egui::Button::new(txt).fill(if sel { HOVER } else { Color32::TRANSPARENT }).rounding(6.0);
+                    if ui.add_sized([w, 26.0], btn).clicked() && !sel {
+                        *value = val;
+                        changed = true;
+                    }
+                }
+            });
+        });
+        changed
+    }
+
+    /// What the flow diagram shows.
+    pub struct Flow<'a> {
+        pub running: bool,
+        pub apps: &'a str,     // left-top node label
+        pub apps_on: bool,     // apps are being sent (running, not muted)
+        pub voice_on: bool,    // real mic mixed in (running, not muted)
+        pub game: &'a str,     // right node label
+        pub hear_on: bool,     // "Hear myself": mic → headphones
+        pub listen_on: bool,   // "Listen to what's sent": System-to-Mic → headphones
+        pub level: f32,        // what System-to-Mic is sending, 0..1
+    }
+
+    /// Animated diagram of where the sound goes. Dots move along a line only while sound is
+    /// sent that way; lines that carry nothing are dim. Animates while visible; stops when minimized.
+    pub fn flow(ui: &mut egui::Ui, f: &Flow) {
+        let w = ui.available_width();
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(w, 132.0), egui::Sense::hover());
+        let p = ui.painter_at(rect);
+        let rect = rect.shrink2(egui::vec2(3.0, 0.0)); // keep box borders inside the clip
+        let w = rect.width();
+        let time = ui.input(|i| i.time) as f32;
+        let weak = ui.visuals().weak_text_color();
+        let strong = ui.visuals().strong_text_color();
+        let at = |x: f32, y: f32| rect.min + egui::vec2(x, y);
+
+        // three columns with room for the lines between them, at any window width
+        let node_w = (w * 0.25).min(120.0);
+        let mid_w = (w * 0.30).min(130.0);
+        let apps = egui::Rect::from_min_size(at(0.0, 4.0), egui::vec2(node_w, 34.0));
+        let voice = egui::Rect::from_min_size(at(0.0, 56.0), egui::vec2(node_w, 34.0));
+        let vmic = egui::Rect::from_center_size(at(w * 0.52, 47.0), egui::vec2(mid_w, 40.0));
+        let game = egui::Rect::from_min_size(at(w - node_w, 30.0), egui::vec2(node_w, 34.0));
+        let phones = egui::Rect::from_min_size(at(w - node_w, 94.0), egui::vec2(node_w, 34.0));
+
+        // Steady, calm pace (px per second). Loudness makes the dots bigger, not faster: changing the
+        // speed with the level made every dot jump.
+        const PX_PER_SEC: f32 = 22.0;
+        let radius = 2.5 + f.level.clamp(0.0, 1.0) * 1.5;
+        let edge = |a: egui::Pos2, b: egui::Pos2, on: bool, color: Color32, phase: f32| {
+            let dx = (b.x - a.x) * 0.5;
+            let pts = [a, a + egui::vec2(dx, 0.0), b - egui::vec2(dx, 0.0), b];
+            let line = if on { color.gamma_multiply(0.45) } else { Color32::from_gray(48) };
+            p.add(egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, egui::Stroke::new(2.0_f32, line)));
+            if on {
+                let curve = egui::epaint::CubicBezierShape::from_points_stroke(pts, false, Color32::TRANSPARENT, egui::Stroke::NONE);
+                // one dot per ~28 px of line, moving at the same pace on every line
+                let n = ((b - a).length() / 28.0).ceil().max(1.0) as usize;
+                for k in 0..n {
+                    let t = (time * PX_PER_SEC / (b - a).length().max(1.0) + phase + k as f32 / n as f32).fract();
+                    let fade = (t * std::f32::consts::PI).sin(); // fade in and out at the ends
+                    p.circle_filled(curve.sample(t), radius, color.gamma_multiply(0.35 + 0.65 * fade));
+                }
+            }
+        };
+        edge(apps.right_center(), vmic.left_center() - egui::vec2(0.0, 6.0), f.apps_on, GREEN, 0.0);
+        edge(voice.right_center(), vmic.left_center() + egui::vec2(0.0, 6.0), f.voice_on, ACCENT, 0.13);
+        edge(vmic.right_center(), game.left_center(), f.running, GREEN, 0.31);
+        edge(voice.right_center() + egui::vec2(0.0, 8.0), phones.left_center() + egui::vec2(0.0, 6.0), f.hear_on, ACCENT, 0.57);
+        edge(vmic.center_bottom(), phones.left_center() - egui::vec2(0.0, 6.0), f.listen_on, YELLOW, 0.71);
+
+        let node = |r: egui::Rect, label: &str, on: bool, hero: bool| {
+            let fill = if hero && on { ACCENT.gamma_multiply(0.22) } else { FIELD };
+            let stroke = if on { egui::Stroke::new(1.0_f32, if hero { ACCENT } else { Color32::from_gray(80) }) } else { egui::Stroke::NONE };
+            p.rect(r, 9.0, fill, stroke);
+            let galley = p.layout(label.to_string(), egui::FontId::proportional(12.5), if on { strong } else { weak }, r.width() - 12.0);
+            p.galley(r.center() - galley.size() / 2.0, galley, strong);
+        };
+        node(apps, f.apps, f.apps_on, false);
+        node(voice, "Your voice", f.voice_on || f.hear_on, false);
+        node(vmic, "System-to-Mic", f.running, true);
+        node(game, f.game, f.running, false);
+        node(phones, "Headphones", f.hear_on || f.listen_on, false);
+
+        let moving = f.running || f.hear_on;
+        // Smooth while in front, lighter while visible behind other windows, stopped when minimized.
+        let (focused, minimized) = ui.input(|i| (i.focused, i.viewport().minimized == Some(true)));
+        if moving && !minimized {
+            let ms = if focused { 33 } else { 80 };
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(ms));
+        }
+    }
+
+    /// Thin level bar, -60..0 dB.
     pub fn meter(ui: &mut egui::Ui, level: f32, running: bool) {
         let db = 20.0 * level.max(1e-6).log10();
         let frac = if running { ((db + 60.0) / 60.0).clamp(0.0, 1.0) } else { 0.0 };
-        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 22.0), egui::Sense::hover());
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 4.0), egui::Sense::hover());
         let p = ui.painter();
-        p.rect_filled(rect, 6.0, ui.visuals().extreme_bg_color);
-        let color = if level > 0.97 { RED } else if db > -12.0 { YELLOW } else { GREEN };
+        p.rect_filled(rect, 2.0, FIELD);
         if frac > 0.0 {
+            let color = if level > 0.97 { RED } else if db > -12.0 { YELLOW } else { GREEN };
             let mut fill = rect;
             fill.set_width(rect.width() * frac);
-            p.rect_filled(fill, 6.0, color);
+            p.rect_filled(fill, 2.0, color);
         }
-        let text = if !running {
-            "not running".to_string()
-        } else if db < -59.0 {
-            "silence".to_string()
+    }
+}
+
+const WIN_W: f32 = 440.0;
+const PAD_X: f32 = 20.0;
+const PAD_Y: f32 = 18.0;
+
+/// Size the window to its content: fixed width, height that grows and shrinks with what is shown
+/// (e.g. opening "More"), capped to the screen. No page scroll bar unless the screen is too short.
+fn fit_window(ctx: &egui::Context, want_h: f32) {
+    // screen_rect, not viewport().inner_rect: on Wayland the window position is unknown, so
+    // inner_rect is None there and the window would never be resized.
+    let (cur, monitor) = ctx.input(|i| (i.screen_rect().size(), i.viewport().monitor_size));
+    let max_h = monitor.map_or(f32::INFINITY, |m| m.y - 80.0);
+    let want = egui::vec2(WIN_W, want_h.ceil().min(max_h).max(240.0));
+    if (cur.x - want.x).abs() > 1.0 || (cur.y - want.y).abs() > 1.0 {
+        // Pin min = max = wanted size (so the user can't drag it out of shape), then resize.
+        // Not `resizable(false)`: on Wayland that freezes the first size and ignores InnerSize.
+        // Order matters so min never exceeds max: raise max first when growing, lower min first when shrinking.
+        let growing = want.y > cur.y;
+        let (first, second) = if growing {
+            (egui::ViewportCommand::MaxInnerSize(want), egui::ViewportCommand::MinInnerSize(want))
         } else {
-            format!("{db:.0} dB")
+            (egui::ViewportCommand::MinInnerSize(want), egui::ViewportCommand::MaxInnerSize(want))
         };
-        p.text(rect.center(), egui::Align2::CENTER_CENTER, text, egui::FontId::proportional(12.5), ui.visuals().strong_text_color());
+        ctx.send_viewport_cmd(first);
+        ctx.send_viewport_cmd(second);
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want));
     }
 }
 
@@ -1032,167 +1249,170 @@ impl eframe::App for App {
         let mut hear_toggled: Option<bool> = None;
         let mut hear_vol_changed = false;
         let mut toggle = false;
+        let mut content_h = 0.0;
 
         egui::CentralPanel::default()
-            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(16.0))
+            .frame(egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::symmetric(PAD_X, PAD_Y)))
             .show(ctx, |ui| {
-            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            // ---- header: title, state, start/stop ----
+            // The window fits its content (see fit_window); this only scrolls, bar hidden, on a too-short screen.
+            let out = egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                .show(ui, |ui| {
+            // ---- header: name + state, start/stop ----
             ui.horizontal(|ui| {
                 ui.vertical(|ui| {
-                    ui.heading("Sys2Mic");
-                    let (dot, color) = if self.status.starts_with("Error") {
-                        ("● Error", theme::RED)
+                    ui.label(egui::RichText::new("Sys2Mic").heading().strong());
+                    let (text, color) = if self.status.starts_with("Error") {
+                        ("Error", theme::RED)
                     } else if running {
-                        ("● Sending to System-to-Mic", theme::GREEN)
+                        ("Sending to System-to-Mic", theme::GREEN)
                     } else {
-                        ("○ Stopped", ui.visuals().weak_text_color())
+                        ("Off", ui.visuals().weak_text_color())
                     };
-                    ui.label(egui::RichText::new(dot).color(color));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        theme::dot(ui, color);
+                        ui.label(egui::RichText::new(text).small().color(color));
+                    });
                 });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (text, fill) = if running {
-                        ("■  Stop", theme::RED.linear_multiply(0.8))
-                    } else {
-                        ("▶  Start", theme::GREEN.linear_multiply(0.8))
-                    };
-                    let btn = egui::Button::new(egui::RichText::new(text).size(16.0).strong().color(egui::Color32::WHITE))
+                    let (text, fill) = if running { ("Stop", theme::RED.gamma_multiply(0.85)) } else { ("Start", theme::ACCENT) };
+                    let btn = egui::Button::new(egui::RichText::new(text).size(15.0).strong().color(egui::Color32::WHITE))
                         .fill(fill)
-                        .rounding(8.0);
-                    if ui.add_sized([120.0, 40.0], btn).clicked() {
+                        .rounding(18.0);
+                    if ui.add_sized([96.0, 36.0], btn).clicked() {
                         toggle = true;
                     }
                 });
             });
+            ui.add_space(6.0);
             let lvl = self.route.as_ref().and_then(|r| r.meter.as_ref()).map_or(0.0, |m| m.level());
-            theme::meter(ui, lvl, running);
+            let game = self.route.as_ref().and_then(|r| r.moved.first().cloned()).unwrap_or_else(|| "Game / call".into());
+            let apps_label = if !self.cfg.only_apps {
+                "All audio".to_string()
+            } else {
+                match self.cfg.apps.len() {
+                    0 => "No apps".into(),
+                    1 => self.cfg.known_apps.iter().find(|(k, _)| k == &self.cfg.apps[0]).map_or(self.cfg.apps[0].clone(), |(_, l)| l.clone()),
+                    n => format!("{n} apps"),
+                }
+            };
+            theme::flow(ui, &theme::Flow {
+                running,
+                apps: &apps_label,
+                apps_on: running && !self.cfg.sys_muted && !(self.cfg.only_apps && self.cfg.apps.is_empty()),
+                voice_on: running && self.cfg.include_mic && !self.cfg.mic_muted && !self.cfg.mic.is_empty(),
+                game: &game,
+                hear_on: self.hear.is_some(),
+                listen_on: running && self.cfg.listen,
+                level: lvl,
+            });
             if self.status.starts_with("Error") || self.status.contains("moved") {
                 let c = if self.status.starts_with("Error") { theme::RED } else { ui.visuals().weak_text_color() };
                 ui.label(egui::RichText::new(&self.status).small().color(c));
-            } else if running {
-                ui.label(egui::RichText::new("Pick \"System-to-Mic\" as the microphone in your app.").small().weak());
             }
-            ui.add_space(6.0);
 
             // ---- what gets sent ----
-            theme::card(ui, "What goes into the mic", |ui| {
-                ui.add_enabled_ui(!running, |ui| {
-                    ui.horizontal(|ui| {
-                        let w = (ui.available_width() - 8.0) / 2.0;
-                        for (val, text) in [(true, "Selected apps"), (false, "All system audio")] {
-                            let b = egui::Button::new(text).selected(self.cfg.only_apps == val);
-                            if ui.add_sized([w, 28.0], b).clicked() && self.cfg.only_apps != val {
-                                self.cfg.only_apps = val;
-                                cfg_changed = true;
-                            }
-                        }
-                    });
-                });
-                if self.cfg.only_apps {
-                    ui.label(egui::RichText::new("Ticked apps go into the mic whenever they make sound, and still play on your speakers.").small().weak());
-                    cfg_changed |= self.app_picker(ui);
-                } else {
-                    ui.horizontal(|ui| {
-                        ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new("From"));
-                        cfg_changed |= Self::picker(ui, "out", &self.outputs, &mut self.cfg.output, !running);
-                    });
-                }
-                vol_changed |= Self::volume_row(ui, "Volume", &mut self.cfg.sys_vol, Some(&mut self.cfg.sys_muted), 200.0);
+            theme::section(ui, "Send");
+            ui.add_enabled_ui(!running, |ui| {
+                cfg_changed |= theme::segmented(ui, &mut self.cfg.only_apps, (true, "Selected apps"), (false, "All audio"));
             });
-            ui.add_space(6.0);
+            if self.cfg.only_apps {
+                cfg_changed |= self.app_picker(ui);
+            } else {
+                cfg_changed |= Self::picker(ui, "out", &self.outputs, &mut self.cfg.output, !running);
+            }
+            vol_changed |= Self::volume_row(ui, "Volume", &mut self.cfg.sys_vol, Some(&mut self.cfg.sys_muted), 200.0);
 
             // ---- your microphone ----
-            theme::card(ui, "Your microphone", |ui| {
-                let hearing = self.hear.is_some();
-                ui.horizontal(|ui| {
-                    ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new("Device"));
-                    cfg_changed |= Self::picker(ui, "mic", &self.mics, &mut self.cfg.mic, !running && !hearing);
-                });
-                ui.add_enabled_ui(!running, |ui| {
-                    cfg_changed |= ui.checkbox(&mut self.cfg.include_mic, "Mix my real mic in too").changed();
-                });
-                if self.cfg.include_mic {
-                    vol_changed |= Self::volume_row(ui, "Volume", &mut self.cfg.mic_vol, Some(&mut self.cfg.mic_muted), 200.0);
-                }
+            theme::section(ui, "Microphone");
+            let hearing = self.hear.is_some();
+            cfg_changed |= Self::picker(ui, "mic", &self.mics, &mut self.cfg.mic, !running && !hearing);
+            cfg_changed |= theme::switch_row(ui, "Mix my voice in", &mut self.cfg.include_mic, !running, "Send your real mic together with the apps.");
+            if self.cfg.include_mic {
+                vol_changed |= Self::volume_row(ui, "Volume", &mut self.cfg.mic_vol, Some(&mut self.cfg.mic_muted), 200.0);
+            }
+            let mut want = hearing;
+            if theme::switch_row(
+                ui,
+                "Hear myself",
+                &mut want,
+                !self.cfg.mic.is_empty() && !self.cfg.hear_out.is_empty(),
+                "Plays your mic in your headphones with almost no delay. Use headphones, not speakers.",
+            ) {
+                hear_toggled = Some(want);
+            }
+            if hearing {
+                let lvl = self.hear.as_ref().map_or(0.0, |h| h.level());
+                theme::meter(ui, lvl, true);
+                hear_vol_changed |= Self::volume_row(ui, "Level", &mut self.cfg.hear_vol, None, 150.0);
+            }
 
-                // ---- hear myself ----
-                ui.separator();
-                ui.horizontal(|ui| {
-                    let mut want = hearing;
-                    ui.add_enabled_ui(!self.cfg.mic.is_empty() && !self.cfg.hear_out.is_empty(), |ui| {
-                        if ui.checkbox(&mut want, "🎧 Hear myself on").on_hover_text("Plays your mic in your headphones with almost no delay, so you can hear yourself talk.").changed() {
-                            hear_toggled = Some(want);
-                        }
-                    });
-                    cfg_changed |= Self::picker(ui, "hear_out", &self.outputs, &mut self.cfg.hear_out, !hearing);
-                });
-                if hearing {
-                    let lvl = self.hear.as_ref().map_or(0.0, |h| h.level());
-                    theme::meter(ui, lvl, true);
-                    ui.label(egui::RichText::new("The bar moves when you talk. If it stays on \"silence\", pick another device.").small().weak());
-                    hear_vol_changed |= Self::volume_row(ui, "Hear vol", &mut self.cfg.hear_vol, None, 150.0);
-                }
-                ui.label(egui::RichText::new("Use headphones: on speakers your mic hears itself and screeches.").small().weak());
-            });
-            ui.add_space(6.0);
-
-            // ---- listen ----
-            // In only-apps mode nothing is taken from an output's monitor, so any output is safe.
-            let conflict = !self.cfg.only_apps && !self.cfg.listen_out.is_empty() && self.cfg.listen_out == self.cfg.output;
-            egui::CollapsingHeader::new(egui::RichText::new("🎧  Listen to what's being sent").strong())
-                .default_open(self.cfg.listen)
+            // ---- everything else ----
+            ui.add_space(10.0);
+            egui::CollapsingHeader::new(egui::RichText::new("More").small().strong().color(ui.visuals().weak_text_color()))
+                .default_open(false)
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        let mut want = self.cfg.listen;
-                        ui.add_enabled_ui(running && !conflict && !self.cfg.listen_out.is_empty(), |ui| {
-                            if ui.checkbox(&mut want, "Play it on").changed() {
-                                listen_toggled = Some(want);
-                            }
+                        ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new(egui::RichText::new("Hear on").weak()));
+                        cfg_changed |= Self::picker(ui, "hear_out", &self.outputs, &mut self.cfg.hear_out, !hearing);
+                    });
+                    ui.add_enabled_ui(!running, |ui| {
+                        cfg_changed |= theme::switch_row(
+                            ui,
+                            "Move recording apps onto System-to-Mic",
+                            &mut self.cfg.make_default,
+                            !running,
+                            "For games like CS2 that have no microphone picker. Your system's default mic is never changed.",
+                        );
+                        ui.horizontal(|ui| {
+                            ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new(egui::RichText::new("Latency").weak()));
+                            ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
+                            cfg_changed |= ui.add(egui::Slider::new(&mut self.cfg.latency_ms, 5..=200).suffix(" ms")).changed();
                         });
+                    });
+
+                    // In only-apps mode nothing is taken from an output's monitor, so any output is safe.
+                    let conflict = !self.cfg.only_apps && !self.cfg.listen_out.is_empty() && self.cfg.listen_out == self.cfg.output;
+                    ui.add_space(6.0);
+                    let mut want = self.cfg.listen;
+                    if theme::switch_row(
+                        ui,
+                        "Listen to what's sent",
+                        &mut want,
+                        running && !conflict && !self.cfg.listen_out.is_empty(),
+                        "Replays the whole mic, after a delay, so you can check it. Turn it off while gaming: it doubles everything you hear.",
+                    ) {
+                        listen_toggled = Some(want);
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new(egui::RichText::new("Play on").weak()));
                         cfg_changed |= Self::picker(ui, "listen_out", &self.outputs, &mut self.cfg.listen_out, !self.cfg.listen);
                     });
-                    if !running {
-                        ui.label(egui::RichText::new("Start first, then turn this on.").small().weak());
-                    }
                     if conflict {
-                        ui.colored_label(theme::YELLOW, "⚠ Use a different output (e.g. headphones). The same one would feed back and screech.");
+                        ui.colored_label(theme::YELLOW, "Pick another output: the same one would feed back.");
                     }
                     vol_changed |= Self::volume_row(ui, "Volume", &mut self.cfg.listen_vol, None, 150.0);
                     ui.horizontal(|ui| {
-                        ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new("Delay"));
-                        ui.spacing_mut().slider_width = (ui.available_width() - 80.0).max(80.0);
+                        ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new(egui::RichText::new("Delay").weak()));
+                        ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
                         let r = ui.add(egui::Slider::new(&mut self.cfg.listen_delay_ms, 0..=2000).suffix(" ms").step_by(10.0));
                         if r.drag_stopped() || (r.changed() && !r.dragged()) {
                             delay_changed = true;
                         }
                     });
-                });
-
-            // ---- advanced ----
-            egui::CollapsingHeader::new(egui::RichText::new("⚙  Advanced").strong())
-                .default_open(false)
-                .show(ui, |ui| {
+                    ui.add_space(4.0);
                     ui.add_enabled_ui(!running, |ui| {
-                        cfg_changed |= ui
-                            .checkbox(&mut self.cfg.make_default, "Make System-to-Mic the default mic while running")
-                            .changed();
-                        ui.label(egui::RichText::new("Needed for games like CS2 that have no microphone picker.").small().weak());
-                        ui.horizontal(|ui| {
-                            ui.add_sized([theme::LABEL_W, 20.0], egui::Label::new("Latency"));
-                            cfg_changed |= ui.add(egui::Slider::new(&mut self.cfg.latency_ms, 5..=200).suffix(" ms")).changed();
-                        });
-                        if ui.button("⟳  Refresh device lists").clicked() {
+                        if ui.button("Refresh devices").clicked() {
                             self.refresh();
                         }
                     });
-                    ui.label(
-                        egui::RichText::new("Tip: if people in a call hear themselves, play the call through a different output than the one you forward.")
-                            .small()
-                            .weak(),
-                    );
                 });
             });
+            content_h = out.content_size.y;
         });
+        fit_window(ctx, content_h + 2.0 * PAD_Y);
 
         if toggle {
             self.cfg.save();
@@ -1240,7 +1460,11 @@ impl eframe::App for App {
         self.cfg.save();
         self.hear = None;
         if let Some(mut r) = self.route.take() {
-            self.apps.lock().unwrap().link_to = None;
+            {
+                let mut a = self.apps.lock().unwrap();
+                a.link_to = None;
+                a.capture_to = None;
+            }
             r.stop();
         }
     }
@@ -1262,8 +1486,8 @@ fn main() -> eframe::Result<()> {
     };
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([560.0, 720.0])
-            .with_min_inner_size([440.0, 420.0])
+            .with_inner_size([WIN_W, 640.0]) // the height then follows the content
+
             .with_app_id("sys2mic")
             .with_title("Sys2Mic"),
         ..Default::default()

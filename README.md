@@ -29,7 +29,7 @@ Zoom, Google Meet, OBS, Steam or any game, and everyone on the other side hears 
 | **You still hear everything** | Your apps keep playing on your speakers or headphones as usual. Nothing is rerouted away from you. |
 | **Live level meter** | Shows exactly how loud the virtual mic is. |
 | **Listen** | Hear what others hear on another output (e.g. headphones), with an adjustable delay. |
-| **Make it the default mic** | Optionally makes System-to-Mic the default microphone while running, and moves apps that are already recording onto it. |
+| **Move recording apps** | Optionally moves apps that are recording (e.g. CS2, which has no mic picker) onto System-to-Mic while running, and back to your real mic when it stops. Your system default mic is never changed. |
 | **Clean up after itself** | Everything it creates is temporary. Stopping it, or running `sys2mic --cleanup`, puts your audio setup back. |
 
 ## 🔧 How it works
